@@ -11,6 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Locked dependencies: dnspython 2.9.2 (CVE-2026-128089) and
   opentelemetry-api 1.45.2 (CVE-2026-126360), both transitive.
+- Every value in a wspr.live query now passes a strict allowlist in one
+  place (`_sql_str`, `_sql_int`) and is never escaped: a value that would need
+  escaping is refused before anything is sent. Previously values were escaped
+  and interpolated at each call site. ClickHouse query parameters were the
+  first choice, but wspr.live accepts only a bare `query` (it drops `param_*`
+  arguments and refuses POST), so values have to sit in the SQL text.
+  Grid prefixes now match with `startsWith()` rather than `LIKE`.
 
 ### Changed
 

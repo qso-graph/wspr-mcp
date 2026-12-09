@@ -204,8 +204,27 @@ def _band_label(mhz: int) -> str:
     return _MHZ_BAND.get(mhz, f"{mhz}MHz")
 
 
-def _sql_escape(s: str) -> str:
-    return s.replace("\\", "\\\\").replace("'", "\\'")
+# Values reach wspr.live inside the SQL text, because the service accepts only
+# a bare ``query``: its front end drops ClickHouse's ``param_<name>`` arguments
+# ("Substitution is not set") and refuses POST (403), tested 2026-12-09. So
+# instead of parameters, every value is turned into SQL here and nowhere else,
+# and only if it passes an allowlist. Nothing is escaped: a value that could
+# need escaping is refused, so no quote or backslash ever reaches the SQL.
+_SQL_STR_RE = re.compile(r"[A-Z0-9/\-]{1,20}")
+
+
+def _sql_str(value: str) -> str:
+    """A string literal for a callsign or grid prefix, or ValueError."""
+    if not isinstance(value, str) or not _SQL_STR_RE.fullmatch(value):
+        raise ValueError(f"Refusing to put {value!r} in a query")
+    return f"'{value}'"
+
+
+def _sql_int(value: int) -> str:
+    """An integer literal, or ValueError."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"Refusing to put {value!r} in a query")
+    return str(value)
 
 
 # ---------------------------------------------------------------------------
@@ -326,7 +345,10 @@ class WSPRClient:
             time.sleep(delay)
 
     def _query(self, sql: str) -> list[dict[str, Any]]:
-        """Execute a SELECT against db1.wspr.live, return rows as dicts."""
+        """Execute a SELECT against db1.wspr.live, return rows as dicts.
+
+        Every value in ``sql`` must come from ``_sql_str`` or ``_sql_int``.
+        """
         self._cb.check()
         self._rate_limit()
 
@@ -387,13 +409,27 @@ class WSPRClient:
 
     @staticmethod
     def _time_filter(hours: int) -> str:
-        return f"time >= now() - INTERVAL {hours} HOUR"
+        return f"time >= now() - toIntervalHour({_sql_int(hours)})"
 
     @staticmethod
     def _band_filter(band_mhz: int | None) -> str:
         if band_mhz is None:
             return ""
-        return f"band = {band_mhz}"
+        return f"band = {_sql_int(band_mhz)}"
+
+    @staticmethod
+    def _path_filter(tx: str, tx_is_grid: bool, rx: str, rx_is_grid: bool) -> str:
+        """Spots between two endpoints, either direction; a grid matches as a prefix."""
+        a, b = _sql_str(tx), _sql_str(rx)
+        if tx_is_grid and rx_is_grid:
+            return (f"((startsWith(tx_loc, {a}) AND startsWith(rx_loc, {b})) OR "
+                    f"(startsWith(tx_loc, {b}) AND startsWith(rx_loc, {a})))")
+        if not tx_is_grid and not rx_is_grid:
+            return (f"((tx_sign = {a} AND rx_sign = {b}) OR "
+                    f"(tx_sign = {b} AND rx_sign = {a}))")
+        call, grid = (b, a) if tx_is_grid else (a, b)
+        return (f"((tx_sign = {call} AND startsWith(rx_loc, {grid})) OR "
+                f"(rx_sign = {call} AND startsWith(tx_loc, {grid})))")
 
     # ======================================================================
     # Tool 1: wspr_spots — Recent spots for a callsign
@@ -435,29 +471,28 @@ class WSPRClient:
                 )]
             self._cache_set(key, data[:limit], _SPOTS_TTL)
             return data[:limit]
-
         wheres = [self._time_filter(hours)]
         bf = self._band_filter(band_mhz)
         if bf:
             wheres.append(bf)
         if call:
-            esc = _sql_escape(call)
-            wheres.append(f"(tx_sign = '{esc}' OR rx_sign = '{esc}')")
+            c = _sql_str(call)
+            wheres.append(f"(tx_sign = {c} OR rx_sign = {c})")
         if grid_prefix:
-            gp = _sql_escape(grid_prefix)
-            wheres.append(f"(tx_loc LIKE '{gp}%' OR rx_loc LIKE '{gp}%')")
+            g = _sql_str(grid_prefix)
+            wheres.append(f"(startsWith(tx_loc, {g}) OR startsWith(rx_loc, {g}))")
         if min_snr is not None:
-            wheres.append(f"snr >= {int(min_snr)}")
+            wheres.append(f"snr >= {_sql_int(int(min_snr))}")
         if max_snr is not None:
-            wheres.append(f"snr <= {int(max_snr)}")
+            wheres.append(f"snr <= {_sql_int(int(max_snr))}")
         if min_distance is not None:
-            wheres.append(f"distance >= {int(min_distance)}")
+            wheres.append(f"distance >= {_sql_int(int(min_distance))}")
 
         sql = (
             f"SELECT time, band, tx_sign, tx_loc, rx_sign, rx_loc, "
             f"snr, distance, power, drift "
             f"FROM wspr.rx WHERE {' AND '.join(wheres)} "
-            f"ORDER BY time DESC LIMIT {limit}"
+            f"ORDER BY time DESC LIMIT {_sql_int(limit)}"
         )
         rows = self._query(sql)
 
@@ -492,7 +527,6 @@ class WSPRClient:
         cached: list[dict[str, Any]] | None = self._cache_get(key)
         if cached is not None:
             return cached
-
         sql = (
             f"SELECT band, count() AS spots, "
             f"uniq(tx_sign) AS tx_stations, "
@@ -543,7 +577,6 @@ class WSPRClient:
         cached: list[dict[str, Any]] | None = self._cache_get(key)
         if cached is not None:
             return cached
-
         wheres = [self._time_filter(hours)]
         bf = self._band_filter(band_mhz)
         if bf:
@@ -558,7 +591,7 @@ class WSPRClient:
             f"groupUniqArray(band) AS bands "
             f"FROM wspr.rx WHERE {' AND '.join(wheres)} "
             f"GROUP BY tx_sign "
-            f"ORDER BY {order} LIMIT {limit}"
+            f"ORDER BY {order} LIMIT {_sql_int(limit)}"
         )
         rows = self._query(sql)
 
@@ -602,7 +635,6 @@ class WSPRClient:
         cached: list[dict[str, Any]] | None = self._cache_get(key)
         if cached is not None:
             return cached
-
         wheres = [self._time_filter(hours)]
         bf = self._band_filter(band_mhz)
         if bf:
@@ -617,7 +649,7 @@ class WSPRClient:
             f"groupUniqArray(band) AS bands "
             f"FROM wspr.rx WHERE {' AND '.join(wheres)} "
             f"GROUP BY rx_sign "
-            f"ORDER BY {order} LIMIT {limit}"
+            f"ORDER BY {order} LIMIT {_sql_int(limit)}"
         )
         rows = self._query(sql)
 
@@ -679,36 +711,8 @@ class WSPRClient:
         cached: dict[str, Any] | None = self._cache_get(key)
         if cached is not None:
             return cached
-
-        # Build bidirectional filter
-        if tx_is_grid and rx_is_grid:
-            esc_tx = _sql_escape(tx_val)
-            esc_rx = _sql_escape(rx_val)
-            path_filter = (
-                f"((tx_loc LIKE '{esc_tx}%' AND rx_loc LIKE '{esc_rx}%') OR "
-                f"(tx_loc LIKE '{esc_rx}%' AND rx_loc LIKE '{esc_tx}%'))"
-            )
-        elif not tx_is_grid and not rx_is_grid:
-            esc_tx = _sql_escape(tx_val)
-            esc_rx = _sql_escape(rx_val)
-            path_filter = (
-                f"((tx_sign = '{esc_tx}' AND rx_sign = '{esc_rx}') OR "
-                f"(tx_sign = '{esc_rx}' AND rx_sign = '{esc_tx}'))"
-            )
-        else:
-            # Mixed: one call, one grid
-            if tx_is_grid:
-                esc_grid = _sql_escape(tx_val)
-                esc_call = _sql_escape(rx_val)
-            else:
-                esc_call = _sql_escape(tx_val)
-                esc_grid = _sql_escape(rx_val)
-            path_filter = (
-                f"((tx_sign = '{esc_call}' AND rx_loc LIKE '{esc_grid}%') OR "
-                f"(rx_sign = '{esc_call}' AND tx_loc LIKE '{esc_grid}%'))"
-            )
-
-        wheres = [self._time_filter(hours), path_filter]
+        wheres = [self._time_filter(hours),
+                  self._path_filter(tx_val, tx_is_grid, rx_val, rx_is_grid)]
         bf = self._band_filter(band_mhz)
         if bf:
             wheres.append(bf)
@@ -731,15 +735,11 @@ class WSPRClient:
             tx_field = tx_val[:2]
             rx_field = rx_val[:2]
             if tx_field != tx_val or rx_field != rx_val:
-                esc_tx_f = _sql_escape(tx_field)
-                esc_rx_f = _sql_escape(rx_field)
-                proxy_filter = (
-                    f"((tx_loc LIKE '{esc_tx_f}%' AND rx_loc LIKE '{esc_rx_f}%') OR "
-                    f"(tx_loc LIKE '{esc_rx_f}%' AND rx_loc LIKE '{esc_tx_f}%'))"
-                )
-                proxy_wheres = [self._time_filter(hours), proxy_filter]
-                if bf:
-                    proxy_wheres.append(bf)
+                proxy_wheres = [self._time_filter(hours),
+                                self._path_filter(tx_field, True, rx_field, True)]
+                pbf = self._band_filter(band_mhz)
+                if pbf:
+                    proxy_wheres.append(pbf)
                 proxy_sql = (
                     f"SELECT band, count() AS spots, "
                     f"round(avg(snr), 1) AS avg_snr, "
@@ -838,11 +838,10 @@ class WSPRClient:
         cached: dict[str, Any] | None = self._cache_get(key)
         if cached is not None:
             return cached
-
-        gp = _sql_escape(grid_prefix)
+        g = _sql_str(grid_prefix)
         wheres = [
             self._time_filter(hours),
-            f"(tx_loc LIKE '{gp}%' OR rx_loc LIKE '{gp}%')",
+            f"(startsWith(tx_loc, {g}) OR startsWith(rx_loc, {g}))",
         ]
         bf = self._band_filter(band_mhz)
         if bf:
@@ -866,7 +865,7 @@ class WSPRClient:
             f"SELECT time, band, tx_sign, tx_loc, rx_sign, rx_loc, "
             f"snr, distance, power "
             f"FROM wspr.rx WHERE {' AND '.join(wheres)} "
-            f"ORDER BY time DESC LIMIT {limit}"
+            f"ORDER BY time DESC LIMIT {_sql_int(limit)}"
         )
         spot_rows = self._query(spots_sql)
 
@@ -925,19 +924,18 @@ class WSPRClient:
         cached: list[dict[str, Any]] | None = self._cache_get(key)
         if cached is not None:
             return cached
-
         wheres = [self._time_filter(hours)]
         bf = self._band_filter(band_mhz)
         if bf:
             wheres.append(bf)
         if min_distance > 0:
-            wheres.append(f"distance >= {min_distance}")
+            wheres.append(f"distance >= {_sql_int(min_distance)}")
 
         sql = (
             f"SELECT time, band, tx_sign, tx_loc, rx_sign, rx_loc, "
             f"snr, distance, power "
             f"FROM wspr.rx WHERE {' AND '.join(wheres)} "
-            f"ORDER BY distance DESC LIMIT {limit}"
+            f"ORDER BY distance DESC LIMIT {_sql_int(limit)}"
         )
         rows = self._query(sql)
 
@@ -993,31 +991,8 @@ class WSPRClient:
         cached: dict[str, Any] | None = self._cache_get(key)
         if cached is not None:
             return cached
-
-        # Build path filter (same logic as propagation)
-        if tx_is_grid and rx_is_grid:
-            esc_tx, esc_rx = _sql_escape(tx_val), _sql_escape(rx_val)
-            path_filter = (
-                f"((tx_loc LIKE '{esc_tx}%' AND rx_loc LIKE '{esc_rx}%') OR "
-                f"(tx_loc LIKE '{esc_rx}%' AND rx_loc LIKE '{esc_tx}%'))"
-            )
-        elif not tx_is_grid and not rx_is_grid:
-            esc_tx, esc_rx = _sql_escape(tx_val), _sql_escape(rx_val)
-            path_filter = (
-                f"((tx_sign = '{esc_tx}' AND rx_sign = '{esc_rx}') OR "
-                f"(tx_sign = '{esc_rx}' AND rx_sign = '{esc_tx}'))"
-            )
-        else:
-            if tx_is_grid:
-                esc_grid, esc_call = _sql_escape(tx_val), _sql_escape(rx_val)
-            else:
-                esc_call, esc_grid = _sql_escape(tx_val), _sql_escape(rx_val)
-            path_filter = (
-                f"((tx_sign = '{esc_call}' AND rx_loc LIKE '{esc_grid}%') OR "
-                f"(rx_sign = '{esc_call}' AND tx_loc LIKE '{esc_grid}%'))"
-            )
-
-        wheres = [self._time_filter(hours), path_filter]
+        wheres = [self._time_filter(hours),
+                  self._path_filter(tx_val, tx_is_grid, rx_val, rx_is_grid)]
         bf = self._band_filter(band_mhz)
         if bf:
             wheres.append(bf)

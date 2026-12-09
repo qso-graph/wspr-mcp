@@ -21,7 +21,8 @@ from wspr_mcp.client import (
     _band_label,
     _CircuitBreaker,
     _clamp,
-    _sql_escape,
+    _sql_int,
+    _sql_str,
     _validate_band,
     _validate_callsign,
     _validate_grid,
@@ -156,11 +157,16 @@ class TestHelpers:
         assert _band_label(7) == "40m"
         assert _band_label(999) == "999MHz"  # Unknown
 
-    def test_sql_escape(self):
-        """WSPR-L2-023: SQL escape handles quotes and backslashes."""
-        assert _sql_escape("O'Brien") == "O\\'Brien"
-        assert _sql_escape("back\\slash") == "back\\\\slash"
-        assert _sql_escape("normal") == "normal"
+    def test_sql_literals_are_allowlisted(self):
+        """WSPR-L2-023: values become literals only from the allowlist; nothing is escaped."""
+        assert _sql_str("KC4AAA-2") == "'KC4AAA-2'"
+        assert _sql_int(-20) == "-20"
+        for bad in ("O'Brien", "back\\slash", "kc4aaa", "", "A" * 21):
+            with pytest.raises(ValueError):
+                _sql_str(bad)
+        for bad in ("5", 1.5, True):
+            with pytest.raises(ValueError):
+                _sql_int(bad)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
@@ -258,7 +264,7 @@ class TestEdgeCases:
     def test_time_filter(self):
         """WSPR-L2-043: Time filter generates valid SQL fragment."""
         result = WSPRClient._time_filter(24)
-        assert "INTERVAL 24 HOUR" in result
+        assert result == "time >= now() - toIntervalHour(24)"
 
     def test_band_filter_none(self):
         """WSPR-L2-044: Band filter with None returns empty string."""
