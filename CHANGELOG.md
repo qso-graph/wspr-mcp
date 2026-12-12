@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A wspr.live query that failed partway (for example, cut off by the server's
+  15-second limit) could be returned as a complete result. ClickHouse answers
+  200 once rows have started streaming; with
+  `http_write_exception_in_output_format` on, it then closes the JSON and adds
+  an `exception` field beside the rows already sent, so the body parsed and
+  only part of the answer reached the user. Such a response is now refused
+  with an error that names the cause and suggests a shorter time window.
+
 ## [0.6.2] — 2026-12-09
 
 ### Security

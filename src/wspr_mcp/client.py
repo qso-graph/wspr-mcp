@@ -401,6 +401,20 @@ class WSPRClient:
             self._cb.record_failure()
             raise RuntimeError(f"wspr.live query error: {body[:200]}")
 
+        # A query that fails after rows have started streaming still answers 200.
+        # With http_write_exception_in_output_format on, ClickHouse closes the
+        # JSON properly and adds an "exception" field beside the rows it had
+        # already sent, so the body parses and "data" holds only part of the
+        # answer. Returning those rows would present a cut-off result as the
+        # whole one. It is a refused query, not an outage, so the breaker is
+        # left alone.
+        if isinstance(result, dict) and result.get("exception"):
+            raise RuntimeError(
+                "wspr.live stopped partway through the query and the partial "
+                "result was discarded; try a shorter time window. "
+                f"Server said: {str(result['exception'])[:200]}"
+            )
+
         self._cb.record_success()
         rows: list[dict[str, Any]] = result.get("data", [])
         return rows
